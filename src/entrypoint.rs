@@ -671,12 +671,14 @@ pub(crate) fn run() -> eframe::Result<()> {
         let thumbbar_enabled = desktop_surfaces && options.viewport.taskbar != Some(false);
         #[cfg(target_os = "linux")]
         let hide_from_taskbar = options.viewport.taskbar == Some(false);
-        // Without the wgpu feature OpenGL is the only renderer, so there is
-        // one try and each of these is asked for once. When it cannot draw,
-        // fastframe-graphics says why in a native dialog rather than letting
-        // the app quit without a word.
-        let mut options = Some(options);
-        let mut creator: Option<eframe::AppCreator<'_>> = Some(Box::new(move |cc| {
+        // OpenGL is the only renderer except on macOS, where wgpu draws
+        // through Metal first and OpenGL is the fallback. A second try asks
+        // for both of these again, and comes only when the first never ran
+        // the creator, so each try gets a copy of the options and a handle
+        // on the one creator. When nothing can draw, fastframe-graphics says
+        // why in a native dialog rather than letting the app quit without a
+        // word.
+        let creator: eframe::AppCreator<'_> = Box::new(move |cc| {
             if let Some(gl) = &cc.gl {
                 use eframe::glow::HasContext;
                 // eframe has made this window's GL context current
@@ -691,6 +693,12 @@ pub(crate) fn run() -> eframe::Result<()> {
                         gl.get_parameter_string(eframe::glow::VERSION)
                     );
                 }
+            }
+            // wgpu is built in on macOS only, where it is tried first.
+            #[cfg(target_os = "macos")]
+            if let Some(state) = &cc.wgpu_render_state {
+                let info = state.adapter.get_info();
+                log::info!("wgpu renderer: {}; backend: {:?}", info.name, info.backend);
             }
             let mut app = lease.take(&cc.egui_ctx);
             // Built once per window, before the first frame; the
@@ -754,13 +762,20 @@ pub(crate) fn run() -> eframe::Result<()> {
                 stalls: fastframe_shell::StallWatch::default(),
                 screen_asked: None,
             }))
-        }));
+        });
+        let creator = std::rc::Rc::new(std::cell::RefCell::new(Some(creator)));
         fastframe_graphics::Graphics::new("Spotifast")
             .help(spotifast::window::DOWNLOAD_PAGE)
             .dialog(move |trouble| spotifast::window::no_window_dialog(locale, trouble))
             .run_native(
-                || options.take().expect("one try opens the window"),
-                || creator.take().expect("one try opens the window"),
+                || options.clone(),
+                || {
+                    let creator = std::rc::Rc::clone(&creator);
+                    Box::new(move |cc| {
+                        let create = creator.borrow_mut().take();
+                        create.expect("one window runs the creator")(cc)
+                    })
+                },
             )
             .inspect_err(|error| log::error!("Native window failed: {error}"))
     })
@@ -968,6 +983,14 @@ fn native_options(
         viewport,
         persist_window,
         persistence_path,
+        // Two frames in flight on Metal. With eframe's one, egui-wgpu raises
+        // the count for a resize and lowers it after, and shrinking the pool
+        // with drawables in flight stalls a live resize for about a second.
+        #[cfg(target_os = "macos")]
+        wgpu_options: eframe::WgpuConfiguration {
+            surface: eframe::SurfaceConfig::HIGH_THROUGHPUT,
+            ..Default::default()
+        },
         ..Default::default()
     }
 }

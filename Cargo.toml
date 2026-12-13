@@ -71,7 +71,7 @@ fastframe-tray = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0" }
 # Keeps the app running without a window around eframe::run_native.
 fastframe-shell = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0" }
 # Opens the window, and says in a native dialog why when the computer has no
-# OpenGL 2. Without its wgpu feature: MilkDrop draws in the window with glow.
+# OpenGL 2. Its wgpu feature is on for macOS only (see that target below).
 fastframe-graphics = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0" }
 # The title bar the app draws itself: the header drag and double-click on
 # every platform, and on Windows and Linux the caption buttons and resizable
@@ -241,6 +241,11 @@ ctr = "0.9"
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# wgpu draws the window through Metal, with glow as the fallback. An OpenGL
+# window on macOS is not paced by the display: on a 120 Hz ProMotion screen
+# its frames miss refreshes while a page scrolls (#711). MilkDrop is not
+# affected, it draws in processes of its own with their own OpenGL contexts.
+fastframe-graphics = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0", features = ["wgpu"] }
 # The packaged Dock artwork also identifies unbundled Cargo runs.
 fastframe-dock = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0" }
 apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
