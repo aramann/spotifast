@@ -255,6 +255,32 @@ fn same_title(found: &str, title: &str) -> bool {
     !found.is_empty() && found == folded(title)
 }
 
+/// The title without what versions add to it: "Song (Remastered)",
+/// "Song - Live" and "Song [feat. B]" are all "Song".
+fn core_title(title: &str) -> String {
+    let lower = title.to_lowercase();
+    let cut = [" (", " [", " - ", " feat", " ft."]
+        .iter()
+        .filter_map(|cut| lower.find(cut))
+        .filter(|&at| at > 0)
+        .min()
+        .and_then(|at| title.get(..at))
+        .unwrap_or(title);
+    folded(cut)
+}
+
+/// Whether a found title names the track: the same, or the same once what
+/// versions add is taken off both. A search by artist and length alone
+/// finds another song of theirs ("Ride (Unlike Pluto remix)" for Unlike
+/// Pluto's "Misery"), so every search result has to pass this.
+fn title_fits(found: &str, title: &str) -> bool {
+    if same_title(found, title) {
+        return true;
+    }
+    let found = core_title(found);
+    !found.is_empty() && found == core_title(title)
+}
+
 // ---- BiniLyrics ----
 
 const BINI_SEARCH: &str = "https://lyrics-api.binimum.org/";
@@ -310,6 +336,12 @@ fn bini_best(results: Option<&Value>, query: &Query) -> Option<String> {
                 .get("artist_name")
                 .and_then(Value::as_str)
                 .is_some_and(|artist| same_artist(artist, &query.artist))
+        })
+        .filter(|found| {
+            found
+                .get("track_name")
+                .and_then(Value::as_str)
+                .is_none_or(|title| title_fits(title, &query.title))
         })
         .filter_map(|found| {
             let url = found.get("lyricsUrl")?.as_str()?;
@@ -462,13 +494,15 @@ fn netease_songs(root: &Value, query: &Query) -> Vec<String> {
                 return None;
             }
             let title = song.get("name").and_then(Value::as_str).unwrap_or_default();
+            if !title_fits(title, &query.title) {
+                return None;
+            }
             let credited = song.get("artists")?.as_array()?.iter().any(|artist| {
                 let name = artist
                     .get("name")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                same_artist(name, lead)
-                    || (other_script(name, lead) && same_title(title, &query.title))
+                same_artist(name, lead) || other_script(name, lead)
             });
             credited.then_some(((length - seconds).abs(), id))
         })
@@ -565,7 +599,7 @@ fn kugou_candidates(root: &Value, query: &Query) -> Vec<(String, String)> {
             }
             let song = candidate.get("song").and_then(Value::as_str)?;
             let singer = candidate.get("singer").and_then(Value::as_str)?;
-            if !same_title(song, &query.title) {
+            if !title_fits(song, &query.title) {
                 return None;
             }
             if !same_artist(singer, lead) && !other_script(singer, lead) {
@@ -936,6 +970,36 @@ mod tests {
             netease_songs(&root, &query("Song", "Artist", 200)),
             ["3", "2"]
         );
+    }
+
+    /// Another song by the artist, as long as the track, is not its lyrics
+    /// (Unlike Pluto's "Misery" got twenty one pilots' "Ride").
+    #[test]
+    fn searches_keep_only_the_same_title() {
+        let root = serde_json::json!({"result": {"songs": [
+            {"id": 1, "name": "Ride (Unlike Pluto remix)", "duration": 196_000,
+             "artists": [{"name": "Unlike Pluto"}, {"name": "twenty one pilots"}]},
+            {"id": 2, "name": "Misery - Remastered", "duration": 194_000,
+             "artists": [{"name": "Unlike Pluto"}]}
+        ]}});
+        assert_eq!(
+            netease_songs(&root, &query("Misery", "Unlike Pluto", 194)),
+            ["2"]
+        );
+        let results = serde_json::json!([
+            {"artist_name": "Unlike Pluto", "track_name": "Hollow", "duration": 194,
+             "lyricsUrl": "hollow", "timing_type": "word"},
+            {"artist_name": "Unlike Pluto", "track_name": "Misery", "duration": 194,
+             "lyricsUrl": "misery", "timing_type": "line"}
+        ]);
+        assert_eq!(
+            bini_best(Some(&results), &query("Misery", "Unlike Pluto", 194)).as_deref(),
+            Some("misery")
+        );
+        assert!(title_fits("Song (feat. B)", "Song"));
+        assert!(title_fits("Song", "Song - Live at Wembley"));
+        assert!(!title_fits("Songbird", "Song"));
+        assert!(!title_fits("(Intro)", "Outro"));
     }
 
     #[test]
