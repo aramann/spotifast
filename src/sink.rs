@@ -899,6 +899,11 @@ impl Sink for RodioSink {
         ));
         output.fed = true;
         output.last_write = Some(now);
+        note_output_delay(
+            output.queued.frames(),
+            output.sample_rate,
+            output.device.clock().latency(),
+        );
         // Let rodio drain a little; without this the whole track would be
         // decoded into memory at once. A full queue sleeps until rodio has
         // played `REFILL` of it, then is topped up in one go.
@@ -929,6 +934,51 @@ impl Sink for RodioSink {
         }
         self.apply_volume();
         Ok(())
+    }
+}
+
+/// How far the sound coming out of the device now is behind the position
+/// the player reports, in microseconds: what is queued here plus the
+/// latency the device reports (its buffer, and a Bluetooth link's delay).
+/// The player counts a packet as played once it is written here, so lyrics
+/// timed to the word would run ahead of what is heard by this much.
+static OUTPUT_DELAY_US: AtomicU64 = AtomicU64::new(0);
+
+/// The delay between the player's position and the sound heard, for the
+/// local output; zero before it has played anything.
+pub fn output_delay() -> Duration {
+    Duration::from_micros(OUTPUT_DELAY_US.load(Ordering::Relaxed))
+}
+
+/// The delay after a write: `before`, moved an eighth of the way to what
+/// is queued at `sample_rate` plus the device's `latency`, so the queue
+/// topping up and draining does not make it jitter. In microseconds.
+fn smoothed_delay(before: u64, queued_frames: u64, sample_rate: u32, latency: Duration) -> u64 {
+    if sample_rate == 0 {
+        return before;
+    }
+    let queued = queued_frames.saturating_mul(1_000_000) / u64::from(sample_rate);
+    let now = queued.saturating_add(u64::try_from(latency.as_micros()).unwrap_or(u64::MAX));
+    if before == 0 {
+        now
+    } else {
+        (before.saturating_mul(7).saturating_add(now)) / 8
+    }
+}
+
+fn note_output_delay(queued_frames: u64, sample_rate: u32, latency: Duration) {
+    let before = OUTPUT_DELAY_US.load(Ordering::Relaxed);
+    let smoothed = smoothed_delay(before, queued_frames, sample_rate, latency);
+    OUTPUT_DELAY_US.store(smoothed, Ordering::Relaxed);
+    static LOGGED_US: AtomicU64 = AtomicU64::new(0);
+    let logged = LOGGED_US.load(Ordering::Relaxed);
+    if smoothed.abs_diff(logged) > 25_000 {
+        LOGGED_US.store(smoothed, Ordering::Relaxed);
+        log::info!(
+            "sound is heard {} ms after it is queued ({} ms in the device)",
+            smoothed / 1000,
+            latency.as_millis()
+        );
     }
 }
 
@@ -1729,6 +1779,17 @@ mod tests {
 
     /// The ramp is clocked by the sound, not by the wall, so it cannot run
     /// past the audio it is shaping however long it is left waiting.
+    /// The delay is what is queued plus the device's latency, and moves to
+    /// a new reading gradually.
+    #[test]
+    fn the_heard_delay_is_the_queue_and_the_device() {
+        let first = smoothed_delay(0, 9_600, 48_000, Duration::from_millis(50));
+        assert_eq!(first, 250_000);
+        let next = smoothed_delay(first, 0, 48_000, Duration::from_millis(50));
+        assert_eq!(next, (250_000 * 7 + 50_000) / 8);
+        assert_eq!(smoothed_delay(first, 9_600, 0, Duration::ZERO), first);
+    }
+
     #[test]
     fn the_fade_advances_with_the_music_not_the_clock() {
         let transport = Envelope::open(RATE, TRANSPORT_FADE);

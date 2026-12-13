@@ -1035,6 +1035,9 @@ pub struct LyricsRequest {
     /// The local file a `spotify:local:` track plays from, whose own
     /// lyrics come before LRCLIB's.
     pub local_file: Option<std::path::PathBuf>,
+    /// The user's Spicy Lyrics key, when one is set: its word by word
+    /// lyrics come before Spotify's.
+    pub spicy_key: Option<String>,
 }
 
 pub enum Event {
@@ -4971,19 +4974,21 @@ impl Worker {
                     .flatten(),
                 None => None,
             };
-            let exact = match own {
-                Some(found) => Some(found),
-                None => spotify_lyrics(engine, &request.uri, &cache_dir).await,
+            let result = match own {
+                Some(found) => Ok(Some(credited(found, "Lyrics from the file"))),
+                None => {
+                    gather_lyrics(
+                        http,
+                        engine,
+                        cache_dir,
+                        request.uri.clone(),
+                        request.query,
+                        request.spicy_key,
+                    )
+                    .await
+                }
             };
-            let result = match exact {
-                Some(found) => Ok(Some(found)),
-                None => match http {
-                    Ok(http) => crate::lyrics::fetch(&http, &cache_dir, &request.query)
-                        .await
-                        .map_err(|error| format!("{error:#}")),
-                    Err(error) => Err(error),
-                },
-            };
+            let result = result.map(|found| found.map(crate::lyrics::Lyrics::with_breaks));
             let _ = events.send(Event::Lyrics {
                 uri: request.uri,
                 result,
@@ -6638,6 +6643,151 @@ fn settle<T>(result: Result<T, session_reads::Failure>) -> Option<ApiResult<T>> 
 /// Spotify's transcription of the track, when the local session can ask for
 /// one. Answers are cached like LRCLIB's, "none" included; `None` falls
 /// back to LRCLIB.
+/// `lyrics` named as coming from `source`, unless the source named itself.
+fn credited(mut lyrics: crate::lyrics::Lyrics, source: &str) -> crate::lyrics::Lyrics {
+    if lyrics.credit.is_none() {
+        lyrics.credit = Some(crate::lyrics::Credit {
+            text: source.to_owned(),
+            links: Vec::new(),
+        });
+    }
+    lyrics
+}
+
+/// Asks every lyrics source for the track and keeps the best answer: lyrics
+/// timed by the word from whichever source has them, in the order below,
+/// then lyrics timed by the line, Spotify's own first, then untimed text.
+/// The sources are asked at once; the two Chinese catalogs only when no
+/// other times the words.
+async fn gather_lyrics(
+    http: Result<reqwest::Client, String>,
+    engine: Option<Arc<Engine>>,
+    cache_dir: std::path::PathBuf,
+    uri: String,
+    query: crate::lyrics::Query,
+    spicy_key: Option<String>,
+) -> Result<Option<crate::lyrics::Lyrics>, String> {
+    use crate::lyrics::sources::Source;
+    type Asked = tokio::task::JoinHandle<Option<crate::lyrics::Lyrics>>;
+
+    let spotify: Asked = {
+        let (engine, uri, cache_dir) = (engine.clone(), uri.clone(), cache_dir.clone());
+        tokio::spawn(async move {
+            spotify_lyrics(engine, &uri, &cache_dir)
+                .await
+                .map(|found| credited(found, "Spotify"))
+        })
+    };
+    let http = match http {
+        Ok(http) => http,
+        Err(error) => {
+            return match spotify.await.ok().flatten() {
+                Some(found) => Ok(Some(found)),
+                None => Err(error),
+            };
+        }
+    };
+    let spotify_id = uri
+        .strip_prefix("spotify:track:")
+        .filter(|id| id.len() == 22 && id.chars().all(|c| c.is_ascii_alphanumeric()))
+        .map(str::to_owned);
+    let id = spotify_id
+        .clone()
+        .unwrap_or_else(|| crate::lyrics::cache_key(&query));
+    let ask = |source: Source| -> Asked {
+        let (http, cache_dir, id, spotify_id, query, engine, uri) = (
+            http.clone(),
+            cache_dir.clone(),
+            id.clone(),
+            spotify_id.clone(),
+            query.clone(),
+            engine.clone(),
+            uri.clone(),
+        );
+        tokio::spawn(async move {
+            let isrc = match (source, &engine) {
+                (Source::BiniLyrics, Some(engine)) => engine.isrc(&uri).await,
+                _ => None,
+            };
+            crate::lyrics::sources::fetch(
+                source,
+                &http,
+                &cache_dir,
+                &id,
+                spotify_id.as_deref(),
+                &query,
+                isrc.as_deref(),
+            )
+            .await
+            .unwrap_or_else(|error| {
+                log::debug!("{} lyrics unavailable: {error:#}", source.name());
+                None
+            })
+        })
+    };
+    let spicy: Option<Asked> = spicy_key.map(|key| {
+        let (http, cache_dir, uri) = (http.clone(), cache_dir.clone(), uri.clone());
+        tokio::spawn(async move {
+            crate::lyrics::spicy::fetch(&http, &cache_dir, &uri, &key)
+                .await
+                .unwrap_or_else(|error| {
+                    log::debug!("spicy lyrics unavailable: {error:#}");
+                    None
+                })
+        })
+    });
+    // In the order their word timing is preferred.
+    let mut asked: Vec<Asked> = spicy.into_iter().collect();
+    asked.extend([Source::BiniLyrics, Source::Musixmatch, Source::Unison].map(ask));
+    let mut answers = Vec::new();
+    let mut waiting = asked.into_iter();
+    while let Some(next) = waiting.next() {
+        let answer = next.await.ok().flatten();
+        if answer
+            .as_ref()
+            .is_some_and(crate::lyrics::Lyrics::word_timed)
+        {
+            waiting.for_each(|rest| rest.abort());
+            spotify.abort();
+            return Ok(answer);
+        }
+        answers.extend(answer);
+    }
+    for next in [Source::NetEase, Source::KuGou].map(ask) {
+        let answer = next.await.ok().flatten();
+        if answer
+            .as_ref()
+            .is_some_and(crate::lyrics::Lyrics::word_timed)
+        {
+            spotify.abort();
+            return Ok(answer);
+        }
+        answers.extend(answer);
+    }
+    let spotify = spotify.await.ok().flatten();
+    let line_timed = |found: &crate::lyrics::Lyrics| found.synced && !found.instrumental;
+    if let Some(found) = spotify
+        .iter()
+        .chain(&answers)
+        .find(|found| line_timed(found))
+    {
+        return Ok(Some(found.clone()));
+    }
+    let lrclib = crate::lyrics::fetch(&http, &cache_dir, &query)
+        .await
+        .map(|found| found.map(|found| credited(found, "LRCLIB")));
+    match lrclib {
+        Ok(Some(found)) if found.synced || found.instrumental => Ok(Some(found)),
+        lrclib => {
+            let untimed = spotify.into_iter().chain(answers).next();
+            match (untimed, lrclib) {
+                (Some(found), _) => Ok(Some(found)),
+                (None, lrclib) => lrclib.map_err(|error| format!("{error:#}")),
+            }
+        }
+    }
+}
+
 async fn spotify_lyrics(
     engine: Option<Arc<Engine>>,
     uri: &str,

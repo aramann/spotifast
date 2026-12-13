@@ -2352,6 +2352,92 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         });
     }
 
+    // Not in the translation catalogues: this section is this fork's own.
+    const LYRICS_OFFSET_STEP_MS: i32 = 50;
+    const LYRICS_OFFSET_MOST_MS: i32 = 3000;
+    let lyrics = gettext(locale, "Lyrics");
+    let spicy_key = app.settings.spicy_lyrics_key.trim();
+    let spicy_note = if spicy_key.is_empty() {
+        "Word by word lyrics from spicylyrics.org. Paste your own publishable key (sl_pk_) from its developer dashboard, with \"No origin header\" allowed. Each song's Spotify id is sent there."
+    } else if let Some(problem) = crate::lyrics::spicy::key_problem(spicy_key) {
+        problem
+    } else {
+        crate::lyrics::spicy::refusal().unwrap_or(
+            "Lyrics are asked for from spicylyrics.org first, by each song's Spotify id, and shown word by word where it has them.",
+        )
+    };
+    let lyrics_rows = [
+        RowText::new("Spicy Lyrics key", spicy_note),
+        RowText::new(
+            "Lyrics offset",
+            "Lights the words earlier (+) or later (-) than the song's position, to line them up with what you hear. Watch the lyrics panel while you change it.",
+        ),
+    ];
+    if section_matches(&needle, &lyrics, &lyrics_rows) {
+        any_visible = true;
+        let mut key_changed = false;
+        section(ui, &palette, &lyrics, |ui| {
+            filtered_row(ui, &palette, &needle, &lyrics, &lyrics_rows[0], |ui| {
+                if app.settings.spicy_lyrics_key.is_empty()
+                    && theme::icon_button(
+                        ui,
+                        Icon::ExternalLink,
+                        16.0,
+                        palette.secondary,
+                        palette.text,
+                        "Open the Spicy Lyrics developer dashboard",
+                    )
+                    .clicked()
+                {
+                    app.actions
+                        .push(Action::OpenUrl(crate::lyrics::spicy::DASHBOARD.into()));
+                }
+                let response = Frame::new()
+                    .fill(palette.surface)
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        widgets::text_edit(
+                            ui,
+                            locale,
+                            egui::TextEdit::singleline(&mut app.settings.spicy_lyrics_key)
+                                .font(theme::regular(14.0))
+                                .frame(egui::Frame::NONE)
+                                .hint_text("sl_pk_...")
+                                .desired_width(220.0),
+                        )
+                    })
+                    .inner;
+                key_changed |= response.changed();
+            });
+            filtered_row(ui, &palette, &needle, &lyrics, &lyrics_rows[1], |ui| {
+                let offset = &mut app.settings.lyrics_offset_ms;
+                let before = *offset;
+                if *offset != 0 && theme::pill_button(ui, &palette, "Reset", false).clicked() {
+                    *offset = 0;
+                }
+                if theme::pill_button(ui, &palette, "+", false).clicked() {
+                    *offset += LYRICS_OFFSET_STEP_MS;
+                }
+                theme::text(
+                    ui,
+                    format!("{:+.2} s", f64::from(*offset) / 1000.0),
+                    theme::regular(14.0),
+                    palette.text,
+                );
+                if theme::pill_button(ui, &palette, "\u{2212}", false).clicked() {
+                    *offset -= LYRICS_OFFSET_STEP_MS;
+                }
+                *offset = (*offset).clamp(-LYRICS_OFFSET_MOST_MS, LYRICS_OFFSET_MOST_MS);
+                changed |= *offset != before;
+            });
+        });
+        if key_changed {
+            changed = true;
+            app.lyrics_sources_changed();
+        }
+    }
+
     let storage = gettext(locale, "Storage");
     let mut storage_rows = [
         RowText::new(

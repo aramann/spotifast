@@ -16,6 +16,11 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 
+mod pieces;
+pub mod sources;
+pub mod spicy;
+mod ttml;
+
 const API: &str = "https://lrclib.net/api";
 /// Lyrics do not change; a cached answer is good for this long.
 const CACHE_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -44,11 +49,68 @@ pub struct Query {
     pub duration_ms: u32,
 }
 
+/// A word, or a syllable of one, with when it is sung.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Word {
+    pub text: String,
+    pub at_ms: u32,
+    pub end_ms: u32,
+    /// A syllable that runs on from the one before it, with no space between.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub joined: bool,
+}
+
+/// `words` as they read in a line: a space before each, unless it is joined
+/// to the one before.
+pub fn words_text(words: &[Word]) -> String {
+    let mut text = String::new();
+    for (index, word) in words.iter().enumerate() {
+        if index > 0 && !word.joined {
+            text.push(' ');
+        }
+        text.push_str(&word.text);
+    }
+    text
+}
+
+/// Where each of `words` sits in [`words_text`], as byte ranges.
+pub fn word_spans(words: &[Word]) -> Vec<std::ops::Range<usize>> {
+    let mut at = 0;
+    words
+        .iter()
+        .enumerate()
+        .map(|(index, word)| {
+            if index > 0 && !word.joined {
+                at += 1;
+            }
+            let start = at;
+            at += word.text.len();
+            start..at
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Line {
     /// When the line starts; `None` in lyrics that carry no timing.
     pub at_ms: Option<u32>,
     pub text: String,
+    /// The line word by word, when the source times each one. `text` is
+    /// then exactly [`words_text`] of these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<Word>,
+    /// Backing vocals sung along with the line, word by word.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backing: Vec<Word>,
+}
+
+/// Who to name under the lyrics, and their pages.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Credit {
+    pub text: String,
+    /// A label and the address it opens.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +120,9 @@ pub struct Lyrics {
     pub synced: bool,
     /// The database knows there are no words.
     pub instrumental: bool,
+    /// A source whose terms ask to be named wherever its lyrics show.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit: Option<Credit>,
 }
 
 impl Lyrics {
@@ -72,7 +137,91 @@ impl Lyrics {
             .partition_point(|line| line.at_ms.is_some_and(|at| at <= position_ms));
         started.checked_sub(1)
     }
+
+    /// Some line is timed word by word.
+    pub fn word_timed(&self) -> bool {
+        self.synced && self.lines.iter().any(|line| !line.words.is_empty())
+    }
+
+    /// Whether line `index` is an instrumental break: a timed line with no
+    /// words.
+    pub fn is_break(&self, index: usize) -> bool {
+        self.synced
+            && self
+                .lines
+                .get(index)
+                .is_some_and(|line| line.text.trim().is_empty() && line.at_ms.is_some())
+    }
+
+    /// When the break at line `index` starts and ends: at the next line.
+    pub fn break_span(&self, index: usize) -> Option<(u32, u32)> {
+        if !self.is_break(index) {
+            return None;
+        }
+        let start = self.lines[index].at_ms?;
+        let end = self.lines[index + 1..]
+            .iter()
+            .find_map(|line| line.at_ms)
+            .filter(|end| *end > start)?;
+        Some((start, end))
+    }
+
+    /// The lyrics with an empty line, an instrumental break, wherever the
+    /// singing pauses for [`BREAK_MIN_MS`] or more: before the first line,
+    /// and between two lines whose words say when the first one ends. A
+    /// line timed only by its start says nothing of its end, so lines
+    /// timed that way get breaks only where the source wrote them.
+    pub fn with_breaks(mut self) -> Self {
+        if !self.synced || self.lines.is_empty() {
+            return self;
+        }
+        let mut lines = Vec::with_capacity(self.lines.len() + 4);
+        let mut sung_until = Some(0);
+        for line in std::mem::take(&mut self.lines) {
+            let empty = line.text.trim().is_empty();
+            if let (Some(until), Some(at)) = (sung_until, line.at_ms)
+                && !empty
+                && at.saturating_sub(until) >= BREAK_MIN_MS
+                && lines
+                    .last()
+                    .is_none_or(|last: &Line| !last.text.trim().is_empty())
+            {
+                lines.push(Line {
+                    at_ms: Some(until),
+                    ..Line::default()
+                });
+            }
+            sung_until = if empty {
+                None
+            } else {
+                line.words
+                    .iter()
+                    .chain(&line.backing)
+                    .map(|word| word.end_ms)
+                    .max()
+            };
+            // An empty line right after another adds nothing.
+            if empty
+                && lines
+                    .last()
+                    .is_some_and(|last: &Line| last.text.trim().is_empty())
+            {
+                continue;
+            }
+            lines.push(line);
+        }
+        // An empty line at the very end has no next line to wait for.
+        while lines.last().is_some_and(|last| last.text.trim().is_empty()) {
+            lines.pop();
+        }
+        self.lines = lines;
+        self
+    }
 }
+
+/// A pause in the singing this long is an instrumental break, with three
+/// dots in its place, as in Apple Music.
+pub const BREAK_MIN_MS: u32 = 7000;
 
 /// Parses Spotify's `color-lyrics` response.
 pub fn from_spotify(json: &serde_json::Value) -> Option<Lyrics> {
@@ -83,8 +232,13 @@ pub fn from_spotify(json: &serde_json::Value) -> Option<Lyrics> {
         .as_array()?
         .iter()
         .filter_map(|line| {
-            let text = line.get("words")?.as_str()?.trim();
-            if text.is_empty() || text == "\u{266a}" {
+            let mut text = line.get("words")?.as_str()?.trim();
+            // A note is the band playing on: a break when the lines are
+            // timed, nothing when they are not.
+            if text == "\u{266a}" {
+                text = "";
+            }
+            if text.is_empty() && !synced {
                 return None;
             }
             let at_ms = line
@@ -99,6 +253,7 @@ pub fn from_spotify(json: &serde_json::Value) -> Option<Lyrics> {
             Some(Line {
                 at_ms,
                 text: text.to_string(),
+                ..Line::default()
             })
         })
         .collect();
@@ -110,6 +265,7 @@ pub fn from_spotify(json: &serde_json::Value) -> Option<Lyrics> {
         lines,
         synced,
         instrumental: false,
+        credit: None,
     })
 }
 
@@ -359,6 +515,7 @@ impl Record {
                     lines,
                     synced: true,
                     instrumental: false,
+                    credit: None,
                 });
             }
         }
@@ -369,10 +526,12 @@ impl Record {
                 .map(|line| Line {
                     at_ms: None,
                     text: line.trim_end().to_string(),
+                    ..Line::default()
                 })
                 .collect(),
             synced: false,
             instrumental: false,
+            credit: None,
         })
     }
 }
@@ -657,6 +816,7 @@ pub fn from_text(text: &str) -> Option<Lyrics> {
             lines: timed,
             synced: true,
             instrumental: false,
+            credit: None,
         });
     }
     Some(Lyrics {
@@ -666,10 +826,12 @@ pub fn from_text(text: &str) -> Option<Lyrics> {
             .map(|line| Line {
                 at_ms: None,
                 text: line.trim_end().to_string(),
+                ..Line::default()
             })
             .collect(),
         synced: false,
         instrumental: false,
+        credit: None,
     })
 }
 
@@ -695,6 +857,7 @@ pub fn parse_lrc(text: &str) -> Vec<Line> {
             lines.push(Line {
                 at_ms: Some(at_ms),
                 text: body.to_string(),
+                ..Line::default()
             });
         }
     }
@@ -732,7 +895,7 @@ struct Cached {
     found: Option<Lyrics>,
 }
 
-fn cache_key(query: &Query) -> String {
+pub(crate) fn cache_key(query: &Query) -> String {
     let digest = Sha1::digest(
         format!(
             "{}|{}|{}|{}",
@@ -772,6 +935,79 @@ fn write_cache(path: &Path, found: &Option<Lyrics>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sung(at_ms: u32, end_ms: u32, text: &str) -> Line {
+        let words = vec![Word {
+            text: text.into(),
+            at_ms,
+            end_ms,
+            joined: false,
+        }];
+        Line {
+            at_ms: Some(at_ms),
+            text: text.into(),
+            words,
+            backing: Vec::new(),
+        }
+    }
+
+    /// Long pauses in word timed lyrics, and the intro, become breaks that
+    /// last until the next line; short ones and line timed gaps do not.
+    #[test]
+    fn long_pauses_become_breaks() {
+        let lyrics = Lyrics {
+            lines: vec![
+                sung(9_000, 10_000, "one"),
+                sung(12_000, 13_000, "two"),
+                sung(25_000, 26_000, "three"),
+                Line {
+                    at_ms: Some(30_000),
+                    ..Line::default()
+                },
+            ],
+            synced: true,
+            ..Lyrics::default()
+        }
+        .with_breaks();
+        let texts: Vec<_> = lyrics.lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(texts, ["", "one", "two", "", "three"]);
+        assert_eq!(lyrics.break_span(0), Some((0, 9_000)));
+        assert_eq!(lyrics.break_span(3), Some((13_000, 25_000)));
+        assert_eq!(lyrics.break_span(1), None);
+        assert_eq!(lyrics.active_line(20_000), Some(3));
+
+        let line_timed = Lyrics {
+            lines: vec![
+                Line {
+                    at_ms: Some(1_000),
+                    text: "a".into(),
+                    ..Line::default()
+                },
+                Line {
+                    at_ms: Some(60_000),
+                    text: "b".into(),
+                    ..Line::default()
+                },
+            ],
+            synced: true,
+            ..Lyrics::default()
+        }
+        .with_breaks();
+        assert_eq!(line_timed.lines.len(), 2, "no end, so no break");
+    }
+
+    /// Spotify's note lines are breaks in synced lyrics.
+    #[test]
+    fn spotify_notes_are_breaks_when_synced() {
+        let json = serde_json::json!({"lyrics": {"syncType": "LINE_SYNCED", "lines": [
+            {"startTimeMs": "1000", "words": "Hello"},
+            {"startTimeMs": "5000", "words": "\u{266a}"},
+            {"startTimeMs": "20000", "words": "Again"}
+        ]}});
+        let lyrics = from_spotify(&json).unwrap();
+        assert_eq!(lyrics.lines.len(), 3);
+        assert_eq!(lyrics.break_span(1), Some((5_000, 20_000)));
+    }
 
     /// A local LRCLIB that gives each request, in turn, one of `answers`.
     async fn lrclib(
@@ -1063,6 +1299,7 @@ mod tests {
             lines: parse_lrc("[00:05]a\n[00:10]b\n[00:15]c"),
             synced: true,
             instrumental: false,
+            credit: None,
         };
         assert_eq!(lyrics.active_line(0), None);
         assert_eq!(lyrics.active_line(5_000), Some(0));
@@ -1072,6 +1309,7 @@ mod tests {
             lines: vec![Line::default()],
             synced: false,
             instrumental: false,
+            credit: None,
         };
         assert_eq!(plain.active_line(5_000), None);
     }

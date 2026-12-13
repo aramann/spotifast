@@ -4794,7 +4794,20 @@ impl App {
                 duration_ms: now.duration_ms,
             },
             local_file,
+            spicy_key: Some(self.settings.spicy_lyrics_key.trim().to_owned())
+                .filter(|key| crate::lyrics::spicy::key_problem(key).is_none()),
         })));
+    }
+
+    /// The lyrics sources changed: what is shown may no longer be the best
+    /// there is, so the playing track is asked about again.
+    pub fn lyrics_sources_changed(&mut self) {
+        crate::lyrics::spicy::key_changed();
+        self.lyrics_uri = None;
+        self.lyrics = Loadable::NotLoaded;
+        if self.show_lyrics_panel || self.lyrics_fullscreen.is_some() {
+            self.request_lyrics();
+        }
     }
 
     /// Pushes the Winamp window's always-on-top level to the live window.
@@ -17381,10 +17394,12 @@ mod tests {
                     .map(|i| crate::lyrics::Line {
                         at_ms: Some(i * 5000),
                         text: format!("Autoscroll lyric line {i}"),
+                        ..Default::default()
                     })
                     .collect(),
                 synced: true,
                 instrumental: false,
+                credit: None,
             }));
             if let Some(remote) = &mut app.remote {
                 remote.state.is_playing = false;

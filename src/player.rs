@@ -920,6 +920,24 @@ impl Engine {
         }
     }
 
+    /// The recording's ISRC, which BiniLyrics files its lyrics under.
+    pub async fn isrc(&self, track_uri: &str) -> Option<String> {
+        let id = SpotifyId::from_base62(track_uri.strip_prefix("spotify:track:")?).ok()?;
+        let uri = SpotifyUri::Track { id };
+        match MetadataTrack::get(&self.session, &uri).await {
+            Ok(track) => track
+                .external_ids
+                .iter()
+                .find(|external| external.external_type.eq_ignore_ascii_case("isrc"))
+                .map(|external| external.id.trim().to_owned())
+                .filter(|isrc| !isrc.is_empty()),
+            Err(error) => {
+                log::debug!("no ISRC to ask for lyrics with: {error}");
+                None
+            }
+        }
+    }
+
     /// The track's album cover, which the lyrics request names.
     async fn album_cover(&self, id: &SpotifyId) -> Option<FileId> {
         let uri = SpotifyUri::Track { id: *id };

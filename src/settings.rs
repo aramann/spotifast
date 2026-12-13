@@ -455,6 +455,15 @@ pub struct Settings {
     /// MilkDrop rather than the cover's art behind full screen lyrics.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lyrics_milkdrop: bool,
+    /// The user's own Spicy Lyrics publishable key (`sl_pk_`), for lyrics
+    /// timed by the word. Empty asks Spicy Lyrics nothing.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub spicy_lyrics_key: String,
+    /// How much earlier than the song's reported position the lyrics are
+    /// lit, in milliseconds; negative lights them later. For lining word
+    /// timing up with what is heard when an output's delay is not known.
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub lyrics_offset_ms: i32,
     /// The MilkDrop window's size in logical points, when not full-screen.
     pub milkdrop_size: [f32; 2],
     /// Which proxy to use. Older files without this field stay on `system`.
@@ -587,6 +596,8 @@ impl Default for Settings {
             milkdrop_fullscreen: false,
             milkdrop_panel_height: 232,
             lyrics_milkdrop: false,
+            spicy_lyrics_key: String::new(),
+            lyrics_offset_ms: 0,
             milkdrop_size: crate::milkdrop::DEFAULT_SIZE,
             proxy_mode: ProxyMode::System,
             proxy: String::new(),
@@ -2116,4 +2127,8 @@ mod session_tests {
         assert!(crate::util::temporary_files(path.parent().unwrap()).is_empty());
         let _ = std::fs::remove_dir_all(root);
     }
+}
+
+fn is_zero_i32(value: &i32) -> bool {
+    *value == 0
 }

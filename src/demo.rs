@@ -851,6 +851,75 @@ fn sonos_devices(app: &mut App, active: bool) {
     }
 }
 
+/// The sample lyrics timed by the word, as Spicy Lyrics gives them: each
+/// word takes its share of its line's 6.5 seconds, by its length, and one
+/// line has backing vocals.
+#[cfg(feature = "demo")]
+fn sample_word_lyrics() -> crate::lyrics::Lyrics {
+    let mut lyrics = sample_lyrics();
+    for line in &mut lyrics.lines {
+        let letters = line.text.split(' ').map(str::len).sum::<usize>().max(1) as u32;
+        let mut at = line.at_ms.unwrap_or(0);
+        line.words = line
+            .text
+            .split(' ')
+            .map(|word| {
+                let end = at + 6_500 * word.len() as u32 / letters;
+                let word = crate::lyrics::Word {
+                    text: word.to_string(),
+                    at_ms: at,
+                    end_ms: end,
+                    joined: false,
+                };
+                at = end;
+                word
+            })
+            .collect();
+    }
+    if let Some(line) = lyrics.lines.get_mut(6) {
+        let at = line.at_ms.unwrap_or(0) + 3_000;
+        line.backing = vec![
+            crate::lyrics::Word {
+                text: "(so".into(),
+                at_ms: at,
+                end_ms: at + 1_500,
+                joined: false,
+            },
+            crate::lyrics::Word {
+                text: "long)".into(),
+                at_ms: at + 1_500,
+                end_ms: at + 3_500,
+                joined: false,
+            },
+        ];
+    }
+    lyrics.credit = Some(crate::lyrics::Credit {
+        text: "Spicy Lyrics, synced by someone".into(),
+        links: vec![("Maker: someone".into(), "https://spicylyrics.org".into())],
+    });
+    lyrics
+}
+
+/// The word timed sample with the song in an instrumental break at
+/// `position_ms`: the line it would be singing comes 20 seconds later.
+#[cfg(feature = "demo")]
+fn sample_break_lyrics(position_ms: u32) -> crate::lyrics::Lyrics {
+    let mut lyrics = sample_word_lyrics();
+    let from = lyrics.active_line(position_ms).unwrap_or(0);
+    for line in &mut lyrics.lines[from..] {
+        line.at_ms = line.at_ms.map(|at| at + 20_000);
+        for word in line.words.iter_mut().chain(&mut line.backing) {
+            word.at_ms += 20_000;
+            word.end_ms += 20_000;
+        }
+    }
+    lyrics.credit = Some(crate::lyrics::Credit {
+        text: "BiniLyrics".into(),
+        links: Vec::new(),
+    });
+    lyrics.with_breaks()
+}
+
 /// Words to go with the sample track, timed so that the one being sung
 /// sits mid-panel at the demo's playback position.
 #[cfg(any(test, feature = "demo"))]
@@ -877,10 +946,12 @@ fn sample_lyrics() -> crate::lyrics::Lyrics {
             .map(|(at_ms, text)| crate::lyrics::Line {
                 at_ms: Some(*at_ms),
                 text: (*text).to_string(),
+                ..Default::default()
             })
             .collect(),
         synced: true,
         instrumental: false,
+        credit: None,
     }
 }
 
@@ -1624,6 +1695,12 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
             "settings-updates" => {
                 app.winamp.demo_settings_filter = Some("Update automatically".into());
             }
+            // Settings filtered down to the lyrics rows, the offset moved.
+            "settings-lyrics" => {
+                app.settings.lyrics_offset_ms = 150;
+                app.open(Page::Settings);
+                app.winamp.demo_settings_filter = Some("Lyrics".into());
+            }
             // The update window of a copy that can't update itself, for
             // each way Spotifast is installed.
             "update-aur" | "update-homebrew" | "update-apt" | "update-copr" | "update-nixos"
@@ -1936,12 +2013,24 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                     },
                 );
             }
-            "lyrics" | "lyrics-fullscreen" => {
+            "lyrics"
+            | "lyrics-fullscreen"
+            | "lyrics-words"
+            | "lyrics-words-fullscreen"
+            | "lyrics-break"
+            | "lyrics-break-fullscreen" => {
                 app.lyrics_uri = app.now_playing().map(|now| now.uri);
-                app.lyrics = Loadable::Loaded(Some(sample_lyrics()));
+                let position = app.now_playing().map_or(0, |now| now.position_ms);
+                app.lyrics = Loadable::Loaded(Some(if surface.starts_with("lyrics-words") {
+                    sample_word_lyrics()
+                } else if surface.starts_with("lyrics-break") {
+                    sample_break_lyrics(position)
+                } else {
+                    sample_lyrics()
+                }));
                 app.lyrics_following = true;
                 app.show_lyrics_panel = true;
-                if surface == "lyrics-fullscreen" {
+                if surface.ends_with("-fullscreen") {
                     app.actions.push(Action::SetLyricsFullscreen(true));
                 }
             }

@@ -290,9 +290,18 @@ song whose audio does not arrive is skipped as before.
   while the saved rows remain visible. Manual refresh starts immediately.
   Like and Unlike are kept over lagging reads until Spotify confirms them.
 - Spotifast has no telemetry, analytics, or hosted service. When the lyrics
-  panel is open and neither Spotify nor a local file has lyrics, it sends
-  the track's artist, title, album, and length to
-  [lrclib.net](https://lrclib.net). It also checks
+  panel is open and a local file has no lyrics of its own, it looks for
+  lyrics timed by the word, sending only the track, never anything about
+  the account: the track's ISRC to lrc.red and its artist, title, album and
+  length to lyrics-api.binimum.org (BiniLyrics) and unison.boidu.dev;
+  its Spotify id to apic-appmobile.musixmatch.com, with an anonymous token
+  asked for there; and, when none of those times the words, its artist,
+  title and length to music.163.com (NetEase) and kugou.com. With a Spicy
+  Lyrics key set in Settings, it also sends the track's Spotify id and that
+  key to api.spicylyrics.org; without a key nothing is sent there. When no
+  source times the words, Spotify's own lyrics come first, then
+  [lrclib.net](https://lrclib.net), which gets the track's artist, title,
+  album, and length. Every answer is cached by the track. It also checks
   api.github.com once a day for updates. You can turn off automatic checks in
   Settings, or request one there at any time. On macOS, **Check for Updates**
   is also in the application menu. On a connection the system reports as
